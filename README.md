@@ -1,14 +1,22 @@
-The goal is to come up with a cooperative task between humans that requires evolutionary game theory (EGT), computational rationality (CR) and Bayesian game theory (BGT) to be solved.
-Importantly, discarding any of the theories would yield results that differ from the actual observed human behavior.
+# Description
+We consider a finite population of agents exploiting a common finite shared resource of water.
+Water replenishes at a fixed linear rate.
+The agent goal is to draw as much water as possible, while ensuring that each agent survives.
+An agent dies as soon as the amount of water pulled is less than some survival threshold.
 
-From discussing with Gemini, such a task has been found, both prone to mathematical investigation and computer simulation.
-Actual human behaviors can also be compared with the behaviors emerging in the simulation.
+At each time step, agents draw their water simultaneously.
+To determine the amount they should pull, they have access to their
+own survival threshold, the current water level and the distribution
+generating the survival thresholds.
 
-# Task description
-We consider a finite population of farmers exploiting a common finite shared resource of water.
-Water replenishes at a fixed rate, with some noise due to environmental fluctuations.
-Each farmer observes the water level and some local variable giving some partial info about the other farmers actual behaviors.
-A farmer may increase the amount of pumped water for 3 reasons:
-- they are selfish
-- their crops have an urgent need of water
-- more water is available so it is viable if everyone pumps more
+The decision is taken by a neural network, each agent having a separate network.
+This allows heterogeneity to eventually emerge in the population.
+The update of the neural networks follows evolutionary dynamics, to mimic
+what would happen in a population of human farmers across centuries.
+
+If the generation has died prematurely, the most greedy agent is removed from the population.
+Otherwise, the less successful agent is removed.
+
+
+# Install
+pass
