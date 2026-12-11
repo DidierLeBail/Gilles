@@ -38,8 +38,9 @@ class Model(nnx.Module):
     rho : jax.Array
         the vector representation of the distribution generating
         the survival thresholds (e.g. min and max val for a uniform distribution,
-        or mean and std for a Gaussian distribution)
-    
+        or mean and std for a Gaussian distribution);
+        rho_frac contains: (m_min / K, m_max / K, r / K)
+
     Attributes
     ----------
     _input : Array
@@ -48,23 +49,24 @@ class Model(nnx.Module):
         and rho (survival threshold distribution)
     """
 
-    def __init__(self, rng: nnx.Rngs, rho: Array):
+    def __init__(self, rng: nnx.Rngs, rho_frac: Array):
         super().__init__()
         self._input = jnp.zeros(
-            shape=(rho.shape[0] + 2)
+            shape=(rho_frac.shape[0] + 2)
         )
-        self._input = self._input.at[2:].set(rho)
-        self.linear1 = nnx.Linear(4, 10, rngs=rng)
-        self.linear2 = nnx.Linear(10, 1, rngs=rng)
+        self._input = self._input.at[2:].set(rho_frac)
+        self.linear1 = nnx.Linear(self._input.shape[0], 40, rngs=rng)
+        self.linear2 = nnx.Linear(40, 1, rngs=rng)
 
-    def __call__(self, w: float, m: float) -> float:
+    @nnx.jit
+    def __call__(self, w_frac: float, m_frac: float) -> float:
         # load the input
-        self._input = self._input.at[0].set(w)
-        self._input = self._input.at[1].set(m)
+        self._input = self._input.at[0].set(w_frac)
+        self._input = self._input.at[1].set(m_frac)
 
         x = self.linear1(self._input)
-        x = nnx.relu(x)
-        x = jnp.exp(-self.linear2(x))
+        x = self.linear2(nnx.relu(x))
+        x = jnp.exp(-jnp.abs(x))
         return x[0]
 
 class Aquifer:
@@ -148,10 +150,10 @@ class Agent:
             )
         )[0]
 
-    def decision(self, w : float):
+    def decision(self, w : float, K: float):
         """Returns the amount of water the agent wants to draw.
         """
-        return self.m + w * self.model(w, self.m)
+        return self.m + K * self.model(w / K, self.m / w)
 
     def mutate(self, mut_std: float):
         """Modifies the parameters of the agent.
@@ -187,6 +189,7 @@ class StatsPopulation:
     _has_died: bool = False
     water_level: List[float] = field(default_factory=list)
     water_extracted: List[Dict[int, float]] = field(default_factory=list)
+    lifetime: List[int] = field(default_factory=list)
 
 class Population:
     """A population of agents.
@@ -248,6 +251,8 @@ class Population:
         self.agents = agents
         self.mut_std = mut_std
 
+        self.nextGeneration = self._nextGenerationBottom2
+
         self._lastKey = max(self.agents)
         self._fitnesses = {}
 
@@ -255,46 +260,69 @@ class Population:
         self._lastKey += 1
         return self._lastKey
 
-    def evolve(self, stats: StatsPopulation):
-        """Performs one evolutionary step on the population.
+    def _nextGenerationBottom(self):
+        """Removes the agent of least fitness.
+        
+        - take the least successful agent at random among
+          the agents of lowest fitness (they may be several agents)
+        - replace it with an agent chosen at random
+        - mutate the new agent
         """
-        stats._has_died = False
-        self._fitnesses = {key: 0 for key in self.agents}
-        self.pool.replenish()
-
-        # agents and pool dynamics
-        for _ in range(self.T):
-            stats = self.forward(stats)
-            if stats._has_died:
-                for i, val in self._fitnesses.items():
-                    self._fitnesses[i] = -val
-                break
-
-        # evolutionary dynamics:
-        # - take the least successful agent
-        # - replace it with an agent chosen at random
-        # - mutate all agents
         agentToReplace = self.agents[min(
             self._fitnesses, key=lambda el: self._fitnesses[el]
         )]
-        
+
         refAgent = self.agents[jrd.choice(
             key=self.rng.default(),
-            a=jnp.array(list(self._fitnesses)),
+            a=jnp.array([key for key in self.agents if key != agentToReplace.key]),
             shape=(1,)
         ).item()]
 
         newAgent = Agent(
             rng=agentToReplace.rng,
             key=self._nextKey(),
-            model=refAgent.model,
+            model=nnx.clone(refAgent.model, arrays=True),
             threshold_gen=refAgent.threshold_gen
         )
         del self.agents[agentToReplace.key]
         self.agents[newAgent.key] = newAgent
 
-        # mutate the new agent
-        self.agents[newAgent.key].mutate(self.mut_std)
+        # mutate all agents
+        # self.agents[newAgent.key].mutate(self.mut_std)
+        for key in self.agents:
+            self.agents[key].mutate(self.mut_std)
+
+    def _nextGenerationBottom2(self):
+        """Mutates the agent of least fitness.
+        """
+        agentToMutateKey = min(
+            self._fitnesses, key=lambda el: self._fitnesses[el]
+        )
+        self.agents[agentToMutateKey].mutate(self.mut_std)
+
+    def _nextGenerationTop(self):
+        """Keeps the agents of highest fitness."""
+
+    def evolve(self, stats: StatsPopulation):
+        """Performs one evolutionary step on the population.
+        """
+        stats._has_died = False
+        self._fitnesses = {key: 0 for key in self.agents}
+        self.pool.replenish()
+        stats.water_level.append(pool.w)
+
+        # agents and pool dynamics
+        for t in range(self.T):
+            stats = self.forward(stats)
+            if stats._has_died:
+                for i, val in self._fitnesses.items():
+                    self._fitnesses[i] = -val
+                break
+        stats.lifetime.append(t)
+
+        # evolutionary dynamics
+        self.nextGeneration()
+        
         return stats
 
     def forward(self, stats: StatsPopulation):
@@ -311,7 +339,7 @@ class Population:
             agent.new_threshold()
 
             # let the agent take their decision
-            q = agent.decision(self.pool.w)
+            q = agent.decision(self.pool.w, self.pool.K)
 
             # update the fitness
             self._fitnesses[i] += q - agent.m
@@ -326,26 +354,27 @@ class Population:
 
         # the current generation stops here if the water level has dropped
         # to zero
-        if self.pool == 0:
+        if self.pool.w == 0:
             stats._has_died = True
-        
+
         stats.water_level.append(pool.w)
         stats.water_extracted.append(water_extracted)
         return stats
 
 if __name__ == "__main__":
-    N = 10
-    T = 10
+    N = 3
+    T = 5
     mut_std = 0.1
+    K = 20
+    r = 10
 
     # initialize all rng streams, starting from seed 0 (arbitrary):
     # we want one rng stream per agent and one rng stream for the world
     # (evolutionary dynamics and pool)
-    seed = 0
-    n_agents = 3
+    seed = 2
     rng_keys = jrd.randint(
         key=jrd.key(seed=seed),
-        shape=(n_agents + 1,),
+        shape=(N + 1,),
         dtype=jnp.int32,
         minval=0,
         maxval=2e32
@@ -353,24 +382,26 @@ if __name__ == "__main__":
     rngs = [nnx.Rngs(int(key)) for key in rng_keys]
     
     pool = Aquifer(
-        K=10,
-        r=1
+        K=K,
+        r=r
     )
 
     # the distribution rho(m) that generates the survival thresholds
     # this threshold is drawn from the uniform distribution
-    m_min = 1
-    m_max = pool.K
+    # m_min = r / (2 * N)
+    # m_max = r / (2 * N)
+    m_min = 0
+    m_max = 0
 
     def threshold_gen(x: float):
         return x * (m_max - m_min) + m_min
 
     # create the agents
     agents = {}
-    for i in range(n_agents):
+    for i in range(N):
         model = Model(
             rng=rngs[i],
-            rho=jnp.array((m_min, m_max), dtype=jnp.float32)
+            rho_frac=jnp.array((m_min / K, m_max / K, r / K), dtype=jnp.float32)
         )
         agents[i] = Agent(
             rng=rngs[i],
@@ -389,7 +420,7 @@ if __name__ == "__main__":
     )
 
     # nb of evolutionary steps
-    n_epochs = 1
+    n_epochs = 3000
 
     stats = StatsPopulation()
     for epoch in range(n_epochs):
@@ -397,7 +428,23 @@ if __name__ == "__main__":
 
     # visualize the collected stats:
     # - water level over time for each generation
+    # - agent lifetime over generation
+    # - water extracted over time by the whole population
 
     fig, ax = plt.subplots(1, 1)
+    ax.set_xlabel("time")
+    ax.set_ylabel("water level")
     ax.plot(stats.water_level, '.')
+
+    fig, ax = plt.subplots(1, 1)
+    ax.set_xlabel("generation")
+    ax.set_ylabel("lifetime")
+    ax.plot(stats.lifetime, '.')
+
+    fig, ax = plt.subplots(1, 1)
+    ax.set_xlabel("time")
+    ax.set_ylabel("total water extracted")
+    data = [sum(dic.values()) for dic in stats.water_extracted]
+    ax.plot(data, '.')
+    
     plt.show()
